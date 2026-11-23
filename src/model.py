@@ -3,6 +3,7 @@ import math
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 
 def modulate(x, shift, scale):
@@ -22,3 +23,42 @@ class TimeEmbedding(nn.Module):
         # t is in [0, 1]; scaling it spreads it over the sinusoid frequencies.
         a = 1000 * t[:, None] * self.freq[None]
         return self.mlp(torch.cat([a.cos(), a.sin()], dim=1))
+
+
+class Attention(nn.Module):
+    def __init__(self, width, heads):
+        super().__init__()
+        self.heads = heads
+        self.qkv = nn.Linear(width, 3 * width)
+        self.proj = nn.Linear(width, width)
+
+    def forward(self, x):
+        b, n, d = x.shape
+        q, k, v = (self.qkv(x).view(b, n, 3, self.heads, d // self.heads)
+                   .permute(2, 0, 3, 1, 4))
+        out = F.scaled_dot_product_attention(q, k, v)
+        return self.proj(out.transpose(1, 2).reshape(b, n, d))
+
+
+class Block(nn.Module):
+    """Conditioning sets a shift, scale and gate for each sublayer.
+
+    `ada` starts at zero, so every gate is closed and the block is the identity.
+    """
+
+    def __init__(self, width, heads):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(width, elementwise_affine=False)
+        self.norm2 = nn.LayerNorm(width, elementwise_affine=False)
+        self.attn = Attention(width, heads)
+        self.fc1 = nn.Linear(width, 4 * width)
+        self.fc2 = nn.Linear(4 * width, width)
+        self.ada = nn.Linear(width, 6 * width)
+        nn.init.zeros_(self.ada.weight)
+        nn.init.zeros_(self.ada.bias)
+
+    def forward(self, x, c):
+        s1, k1, g1, s2, k2, g2 = self.ada(F.silu(c)).chunk(6, dim=1)
+        x = x + g1.unsqueeze(1) * self.attn(modulate(self.norm1(x), s1, k1))
+        h = self.fc2(F.gelu(self.fc1(modulate(self.norm2(x), s2, k2))))
+        return x + g2.unsqueeze(1) * h
