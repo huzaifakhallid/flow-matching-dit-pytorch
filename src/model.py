@@ -62,3 +62,39 @@ class Block(nn.Module):
         x = x + g1.unsqueeze(1) * self.attn(modulate(self.norm1(x), s1, k1))
         h = self.fc2(F.gelu(self.fc1(modulate(self.norm2(x), s2, k2))))
         return x + g2.unsqueeze(1) * h
+
+
+class FlowTransformer(nn.Module):
+    def __init__(self, width=256, depth=6, heads=4, patch=2, size=28):
+        super().__init__()
+        self.patch = patch
+        self.embed = nn.Conv2d(1, width, patch, stride=patch)
+        self.pos = nn.Parameter(torch.randn(1, (size // patch) ** 2, width) * 0.02)
+        self.time = TimeEmbedding(width)
+        self.classes = nn.Embedding(11, width)  # ten classes plus null
+        nn.init.normal_(self.classes.weight, std=0.02)
+        self.blocks = nn.ModuleList(Block(width, heads) for _ in range(depth))
+        self.norm = nn.LayerNorm(width, elementwise_affine=False)
+        self.ada = nn.Linear(width, 2 * width)
+        self.out = nn.Linear(width, patch * patch)
+        for layer in (self.ada, self.out):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    def forward(self, x, t, y):
+        side = x.shape[-1] // self.patch
+        h = self.embed(x).flatten(2).transpose(1, 2) + self.pos
+        c = self.time(t) + self.classes(y)
+        for block in self.blocks:
+            h = block(h, c)
+        shift, scale = self.ada(F.silu(c)).chunk(2, dim=1)
+        h = self.out(modulate(self.norm(h), shift, scale))
+        h = h.transpose(1, 2).reshape(len(x), self.patch ** 2, side, side)
+        return F.pixel_shuffle(h, self.patch)
+
+
+def load_base(path, device):
+    """The trained model with its averaged weights."""
+    model = FlowTransformer().to(device)
+    model.load_state_dict(torch.load(path, map_location=device)["ema"])
+    return model
