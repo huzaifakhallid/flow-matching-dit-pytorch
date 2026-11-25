@@ -1,6 +1,6 @@
 """Run an experiment and write its numbers and image grid to results/.
 
-    python experiments.py check | steps | guidance
+    python experiments.py check | steps | guidance | lora
 
 Every setting starts from the same noise and labels.
 """
@@ -11,9 +11,11 @@ from pathlib import Path
 
 import torch
 
+from finetune import METHODS, load_tuned
 from src.classifier import Classifier, features_and_predictions
 from src.data import BAG, BASE_CLASSES, load
 from src.flow import sample
+from src.lora import trainable
 from src.metrics import accuracy, diversity, fid
 from src.model import load_base
 from src.utils import autocast, get_device, save_grid, sync
@@ -88,12 +90,40 @@ def sweep(lab, name, settings):
     save_grid(torch.cat(grid), RESULTS / f"{name}.png", cols=18)
 
 
+def lora(lab):
+    ref9, _, _ = lab.real(True, BASE_CLASSES)
+    refb, _, _ = lab.real(True, [BAG])
+    x9, y9 = lab.noise(BASE_CLASSES, lab.a.per_class)
+    xb, yb = lab.noise([BAG], lab.a.bags, seed=1)
+    rows, grid = [], []
+    for method in ["base"] + METHODS:
+        if method == "base":
+            model, count = load_base(lab.a.base, lab.device), 0
+        else:
+            model = load_tuned(lab.a.base, f"{lab.a.tuned}/{method}.pt", method, lab.device)
+            count = sum(p.numel() for p in trainable(model))
+        gen9, _ = lab.generate(model, x9, y9, 50, 1)
+        genb, _ = lab.generate(model, xb, yb, 50, 1)
+        if method == "base":
+            base9 = gen9
+        rows.append({"method": method, "trainable": count,
+                     "bags": {**lab.score(genb, yb, refb), "n": len(yb)},
+                     "others": {**lab.score(gen9, y9, ref9), "n": len(y9),
+                                "pixel_change": (gen9 - base9).square().mean().sqrt().item()}})
+        print(rows[-1], flush=True)
+        grid += [genb[:9], gen9[:9]]
+    save("lora", rows)
+    save_grid(torch.cat(grid), RESULTS / "lora.png", cols=18)
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("name", choices=["check", "steps", "guidance"])
+    p.add_argument("name", choices=["check", "steps", "guidance", "lora"])
     p.add_argument("--base", default="runs/base/last.pt")
+    p.add_argument("--tuned", default="runs/tuned")
     p.add_argument("--classifier", default="runs/classifier.pt")
     p.add_argument("--per-class", type=int, default=300)
+    p.add_argument("--bags", type=int, default=1000)
     p.add_argument("--batch", type=int, default=180)
     a = p.parse_args()
     RESULTS.mkdir(exist_ok=True)
@@ -102,8 +132,10 @@ def main():
         check(lab)
     elif a.name == "steps":
         sweep(lab, "steps", [{"steps": s, "w": 1} for s in (1, 4, 10, 50)])
-    else:
+    elif a.name == "guidance":
         sweep(lab, "guidance", [{"steps": 50, "w": w} for w in (1, 2, 4, 7)])
+    else:
+        lora(lab)
 
 
 if __name__ == "__main__":
